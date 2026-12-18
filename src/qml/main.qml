@@ -97,11 +97,14 @@ ApplicationWindow {
     property string quelleA: ""
     property string quelleB: ""
     property bool aktivA: true
+    property string gewuenscht: ""     // Bild, das gerade angezeigt werden soll
     onFotoChanged: {
         var neu = foto && foto.vorschau ? "file://" + foto.vorschau : ""
-        if (neu === (aktivA ? quelleA : quelleB)) return
-        if (aktivA) quelleB = neu; else quelleA = neu
-        if (neu === "") aktivA = !aktivA
+        if (neu !== (aktivA ? quelleA : quelleB)) {          // sonst ist es schon sichtbar
+            if (aktivA) quelleB = neu; else quelleA = neu
+            if (neu === "") aktivA = !aktivA
+        }
+        gewuenscht = neu      // danach: löst pruefe() aus, auch wenn die Ebene schon fertig geladen war
     }
     property bool alleOffen: Qt.application.arguments.indexOf("--alle") >= 0
     property int anzahl: index ? index.anzahl : 1
@@ -448,8 +451,15 @@ ApplicationWindow {
                                     mipmap: true
                                     visible: false
                                     // erst umschalten, wenn das neue Bild wirklich fertig ist
-                                    function pruefe() { if (status === Image.Ready && source != "" && win.aktivA !== ebene.istA) win.aktivA = ebene.istA }
+                                    // nur einblenden, wenn dieses Bild noch gewünscht ist – sonst würde nach schnellem
+                                    // Hin- und Herblättern ein verspätet geladenes Nachbarbild das aktuelle verdrängen
+                                    function pruefe() {
+                                        if (status === Image.Ready && source != "" && String(source) === win.gewuenscht
+                                                && win.aktivA !== ebene.istA)
+                                            win.aktivA = ebene.istA
+                                    }
                                     onStatusChanged: pruefe()
+                                    Connections { target: win; function onGewuenschtChanged() { bild.pruefe() } }
                                     onSourceChanged: pruefe()   // aus dem Cache kommt kein Statuswechsel
                                 }
                                 MultiEffect {

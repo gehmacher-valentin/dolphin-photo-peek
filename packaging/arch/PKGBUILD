@@ -1,6 +1,6 @@
 # Maintainer: gehmacher-valentin <https://github.com/gehmacher-valentin>
 pkgname=dolphin-photo-peek
-pkgver=1.0.1
+pkgver=1.0.2
 pkgrel=1
 pkgdesc="Quick Look for Dolphin: Space opens a photo viewer with EXIF data, folder browsing and zoom; plus fast DNG thumbnails"
 arch=('x86_64' 'aarch64')
