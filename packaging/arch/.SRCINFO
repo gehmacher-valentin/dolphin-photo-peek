@@ -1,0 +1,26 @@
+pkgbase = dolphin-photo-peek
+	pkgdesc = Quick Look for Dolphin: Space opens a photo viewer with EXIF data, folder browsing and zoom; plus fast DNG thumbnails
+	pkgver = 1.0.1
+	pkgrel = 1
+	url = https://github.com/gehmacher-valentin/dolphin-photo-peek
+	install = dolphin-photo-peek.install
+	arch = x86_64
+	arch = aarch64
+	license = GPL-3.0-or-later
+	makedepends = pkgconf
+	depends = python
+	depends = perl-image-exiftool
+	depends = imagemagick
+	depends = qt6-declarative
+	depends = qt6-base
+	depends = kirigami
+	depends = kio
+	depends = libraw
+	optdepends = dolphin: context menu and Space shortcut
+	optdepends = qt6-location: map for photos with GPS data
+	optdepends = qt6-positioning: map for photos with GPS data
+	optdepends = maplibre-native-qt: map for photos with GPS data
+	source = dolphin-photo-peek-1.0.1.tar.gz::https://github.com/gehmacher-valentin/dolphin-photo-peek/archive/refs/tags/v1.0.1.tar.gz
+	sha256sums = deac3c912aec76c932cc88f68c091ea509ba0898ba0ddfa73eb36ac529f4d296
+
+pkgname = dolphin-photo-peek
