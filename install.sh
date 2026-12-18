@@ -46,7 +46,7 @@ if [[ $action == update ]]; then
     args=()
     for arg in "$@"; do [[ $arg != --update ]] && args+=("$arg"); done
     [[ $setup == ask ]] && args+=(--no-setup)        # keep existing shortcuts as they are
-    exec "$HERE/install.sh" "${args[@]}"
+    PHOTO_PEEK_UPDATING=1 exec "$HERE/install.sh" "${args[@]}"
 fi
 
 if [[ $action == uninstall ]]; then
@@ -84,6 +84,8 @@ if (( ${#missing[@]} )); then
 fi
 
 # ── Photo Peek itself ─────────────────────────────────────────────────────────
+updating=${PHOTO_PEEK_UPDATING:-0}
+[[ -x "$BIN/$NAME" ]] && updating=1                  # already installed → behave like an update
 say "Installing Photo Peek to ~/.local …"
 install -Dm755 "$HERE/src/$NAME"            "$BIN/$NAME"
 install -Dm755 "$HERE/src/$NAME-setup"      "$BIN/$NAME-setup"
@@ -102,10 +104,12 @@ if (( thumbnailer )); then
         say "Building the DNG thumbnailer …"
         make -s -C "$HERE/thumbnailer" clean all
         make -s -C "$HERE/thumbnailer" install PLUGINDIR="$PLUGINDIR"
-        mkdir -p "$(dirname "$ENVFILE")"
-        printf '# Photo Peek: per-user Qt plugins (fast DNG thumbnails)\nQT_PLUGIN_PATH=${HOME}/.local/lib/qt6/plugins\n' > "$ENVFILE"
-        warn "DNG thumbnailer installed – log out and back in once so Dolphin picks it up."
-        warn "After big KDE/Qt updates run ./install.sh --update (or ./install.sh) again to rebuild it."
+        if [[ ! -f $ENVFILE ]]; then
+            mkdir -p "$(dirname "$ENVFILE")"
+            printf '# Photo Peek: per-user Qt plugins (fast DNG thumbnails)\nQT_PLUGIN_PATH=${HOME}/.local/lib/qt6/plugins\n' > "$ENVFILE"
+            warn "DNG thumbnailer installed – log out and back in once so Dolphin picks it up."
+            warn "After big KDE/Qt updates run ./install.sh --update (or ./install.sh) again to rebuild it."
+        fi
     else
         warn "Skipping the DNG thumbnailer (needs a C++ compiler, make, KIO/KF6 headers, Qt 6 and LibRaw dev files)."
         echo "  Arch:          sudo pacman -S --needed base-devel kio libraw"
@@ -115,7 +119,9 @@ if (( thumbnailer )); then
 fi
 
 # ── optional: Space shortcut in Dolphin + window icon ─────────────────────────
-if [[ $setup == ask ]]; then
+if [[ $setup == ask && $updating == 1 ]]; then
+    setup=no                                          # update: leave the existing shortcuts alone
+elif [[ $setup == ask ]]; then
     read -r -p "Open Photo Peek with the Space key in Dolphin (like Quick Look)? [Y/n] " answer || answer=n
     [[ ${answer:-y} =~ ^[YyJj] ]] && setup=yes || setup=no
 fi
@@ -123,4 +129,9 @@ if [[ $setup == yes ]]; then
     if (( enter_rename )); then "$BIN/$NAME-setup" --enter-rename; else "$BIN/$NAME-setup"; fi
 fi
 
-say "Done! Right-click a photo in Dolphin → “Peek (photo info)”$([[ $setup == yes ]] && echo ", or select it and press Space") (restart Dolphin first)."
+version=$("$BIN/$NAME" --version 2>/dev/null | awk '{print $2}')
+if [[ $updating == 1 && $setup != yes ]]; then
+    say "Updated to Photo Peek $version."
+else
+    say "Done! Right-click a photo in Dolphin → “Peek (photo info)”$([[ $setup == yes ]] && echo ", or select it and press Space") (restart Dolphin first)."
+fi
