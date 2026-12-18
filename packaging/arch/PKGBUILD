@@ -1,0 +1,27 @@
+# Maintainer: gehmacher-valentin <https://github.com/gehmacher-valentin>
+pkgname=dolphin-photo-peek
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Quick Look for Dolphin: Space opens a photo viewer with EXIF data, folder browsing and zoom; plus fast DNG thumbnails"
+arch=('x86_64' 'aarch64')
+url="https://github.com/gehmacher-valentin/dolphin-photo-peek"
+license=('GPL-3.0-or-later')
+depends=('python' 'perl-image-exiftool' 'imagemagick' 'qt6-declarative' 'qt6-base' 'kirigami' 'kio' 'libraw')
+makedepends=('pkgconf')
+optdepends=('dolphin: context menu and Space shortcut'
+            'qt6-location: map for photos with GPS data'
+            'qt6-positioning: map for photos with GPS data'
+            'maplibre-native-qt: map for photos with GPS data')
+install=dolphin-photo-peek.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+    cd "$pkgname-$pkgver"
+    make
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    make install PREFIX=/usr DESTDIR="$pkgdir"
+}

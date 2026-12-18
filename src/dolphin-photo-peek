@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+"""Dolphin Photo Peek – Schnellvorschau mit Aufnahmedaten (EXIF) für Fotos.
+
+Aufruf: dolphin-photo-peek DATEI [DATEI …]   (z. B. aus dem Dolphin-Kontextmenü / Leertaste)
+
+Eine einzelne Datei → alle Bilder ihres Ordners sind mit ←/→ durchblätterbar
+(Start beim angeklickten Foto). Mehrere Dateien → nur diese. Aufbereitet wird
+erst bei Bedarf: das gezeigte Bild und ein paar Nachbarn (QML meldet über die
+Datei „wunsch“ im Arbeitsordner, welches Bild gerade gezeigt wird).
+
+Funktioniert bewusst auch auf Netzlaufwerken, wo Dolphin selbst keine
+Metadaten anzeigt. Daten liefert exiftool, die Vorschau wird aus dem RAW/JPG
+extrahiert, das Fenster ist eine QML-Oberfläche (qml/main.qml), gestartet mit
+der Qt6-qml-Laufzeit. Sprache: Deutsch bei deutscher Systemsprache, sonst Englisch
+(erzwingen mit PHOTO_PEEK_LANG=de|en).
+"""
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+
+VERSION = "1.0.0"
+NAME = "dolphin-photo-peek"
+
+
+def daten_ordner():
+    """Ordner mit qml/main.qml: installiert (/usr/share, ~/.local/share) oder direkt aus dem Repo."""
+    hier = os.path.dirname(os.path.realpath(__file__))
+    kandidaten = [os.environ.get("PHOTO_PEEK_DATA", ""),
+                  hier,                                                    # Repo: src/
+                  os.path.join(hier, "..", "share", NAME),                 # <prefix>/bin → <prefix>/share
+                  os.path.expanduser(f"~/.local/share/{NAME}"),
+                  f"/usr/local/share/{NAME}", f"/usr/share/{NAME}"]
+    for k in kandidaten:
+        if k and os.path.isfile(os.path.join(k, "qml", "main.qml")):
+            return os.path.abspath(k)
+    sys.exit(f"{NAME}: qml/main.qml nicht gefunden – Installation unvollständig?")
+
+
+def qml_laufzeit():
+    """Die Qt-6-qml-Laufzeit liegt je nach Distribution woanders (/usr/bin/qml ist oft Qt 5)."""
+    for p in ("/usr/lib/qt6/bin/qml", "/usr/lib64/qt6/bin/qml",
+              "/usr/lib/x86_64-linux-gnu/qt6/bin/qml", "/usr/lib/aarch64-linux-gnu/qt6/bin/qml"):
+        if os.access(p, os.X_OK):
+            return p
+    for name in ("qml6", "qml-qt6"):
+        p = shutil.which(name)
+        if p:
+            return p
+    sys.exit(f"{NAME}: Qt-6-qml-Laufzeit nicht gefunden (Paket qt6-declarative / qml6 installieren)")
+
+
+QML_DATEI = os.environ.get("PHOTO_PEEK_QML") or os.path.join(daten_ordner(), "qml", "main.qml")
+
+
+def sprache_ermitteln():
+    for var in ("PHOTO_PEEK_LANG", "LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        w = os.environ.get(var, "").split(":")[0]
+        if w and w not in ("C", "POSIX"):
+            return "de" if w.lower().startswith("de") else "en"
+    return "en"
+
+
+SPRACHE = sprache_ermitteln()
+DE = SPRACHE == "de"
+
+
+def tr(de, en):
+    return de if DE else en
+
+VORSCHAU_MAX = 1800          # Kantenlänge der Vorschau in Pixel
+HISTO_BINS = 128
+
+WOCHENTAGE = tr(["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"],
+               ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"])
+MONATE = tr(["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August",
+             "September", "Oktober", "November", "Dezember"],
+            ["January", "February", "March", "April", "May", "June", "July", "August",
+             "September", "October", "November", "December"])
+
+MARKEN = {
+    "NIKON CORPORATION": "Nikon", "NIKON": "Nikon", "SONY": "Sony", "Canon": "Canon",
+    "FUJIFILM": "Fujifilm", "OLYMPUS CORPORATION": "Olympus", "OLYMPUS IMAGING CORP.": "Olympus",
+    "OM Digital Solutions": "OM System", "Panasonic": "Panasonic", "RICOH IMAGING COMPANY, LTD.": "Ricoh",
+    "PENTAX": "Pentax", "LEICA CAMERA AG": "Leica", "Apple": "Apple", "samsung": "Samsung",
+    "Google": "Google", "HUAWEI": "Huawei", "Xiaomi": "Xiaomi", "OnePlus": "OnePlus",
+}
+
+# Lesbare Namen für die exiftool-Gruppen in „Alle Metadaten“
+GRUPPEN = {
+    "File": "Datei", "IFD0": "Hauptbild (EXIF IFD0)", "IFD1": "Miniatur (EXIF IFD1)",
+    "ExifIFD": "Aufnahmedaten (EXIF)", "SubIFD": "Rohdaten / Unterbild", "SubIFD1": "Unterbild 1",
+    "SubIFD2": "Unterbild 2", "GPS": "GPS", "Composite": "Berechnete Werte", "MakerNotes": "Herstellerdaten",
+    "Nikon": "Herstellerdaten (Nikon)", "NikonCustom": "Nikon-Individualfunktionen",
+    "NikonScan": "Nikon-Scan", "Sony": "Herstellerdaten (Sony)", "Canon": "Herstellerdaten (Canon)",
+    "CanonCustom": "Canon-Individualfunktionen", "FujiFilm": "Herstellerdaten (Fujifilm)",
+    "Olympus": "Herstellerdaten (Olympus)", "Panasonic": "Herstellerdaten (Panasonic)",
+    "Apple": "Herstellerdaten (Apple)", "ICC_Profile": "Farbprofil (ICC)", "ICC-header": "Farbprofil – Kopf",
+    "ICC-view": "Farbprofil – Ansicht", "ICC-meas": "Farbprofil – Messung", "JFIF": "JFIF",
+    "IPTC": "IPTC", "Photoshop": "Photoshop", "PrintIM": "Druckdaten (PrintIM)", "PreviewIFD": "Vorschaubild",
+    "MPF0": "Mehrbild-Format", "InteropIFD": "Interoperabilität", "PNG": "PNG", "PNG-pHYs": "PNG",
+}
+
+GRUPPEN_EN = {
+    "File": "File", "IFD0": "Main image (EXIF IFD0)", "IFD1": "Thumbnail (EXIF IFD1)",
+    "ExifIFD": "Capture data (EXIF)", "SubIFD": "Raw data / sub-image", "SubIFD1": "Sub-image 1",
+    "SubIFD2": "Sub-image 2", "GPS": "GPS", "Composite": "Computed values", "MakerNotes": "Maker notes",
+    "ICC_Profile": "Colour profile (ICC)", "ICC-header": "Colour profile – header",
+    "ICC-view": "Colour profile – view", "ICC-meas": "Colour profile – measurement",
+    "PrintIM": "Print data (PrintIM)", "PreviewIFD": "Preview image", "MPF0": "Multi-picture format",
+    "InteropIFD": "Interoperability",
+}
+if not DE:
+    GRUPPEN = {k: GRUPPEN_EN.get(k, (f"Maker notes ({k})" if v.startswith("Herstellerdaten") else k))
+               for k, v in GRUPPEN.items()}
+
+# Tags, die als Zahl (-n) bzw. als lesbarer deutscher Text gebraucht werden
+TAGS_ZAHL = ["ISO", "FNumber", "ExposureTime", "FocalLength", "FocalLengthIn35mmFormat",
+             "ExposureCompensation", "ImageWidth", "ImageHeight", "FileSize", "Orientation",
+             "GPSLatitude", "GPSLongitude", "GPSAltitude", "Rating", "LightValue",
+             "ShutterCount", "DateTimeOriginal", "CreateDate", "FileModifyDate"]
+TAGS_TEXT = ["Make", "Model", "LensID", "LensModel", "Lens", "ExposureProgram", "MeteringMode",
+             "WhiteBalance", "Flash", "FocusMode", "ColorSpace", "Software", "SerialNumber",
+             "FileType", "ExposureTime", "ImageStabilization", "VibrationReduction",
+             "SceneCaptureType", "PictureControlName", "CreativeStyle", "FilmMode", "PictureStyle",
+             "Artist", "Copyright", "ImageSize", "FileSize", "BitsPerSample"]
+
+
+RAW_ENDUNGEN = {"dng", "nef", "nrw", "arw", "srf", "sr2", "cr2", "cr3", "crw", "raf", "orf", "rw2",
+                "pef", "srw", "x3f", "3fr", "iiq", "erf", "mef", "mos", "kdc", "rwl"}
+BILD_ENDUNGEN = {"jpg", "jpeg", "jpe", "png", "tif", "tiff", "heic", "heif", "webp", "avif", "jxl",
+                 "gif", "bmp", "dng", "nef", "nrw", "arw", "srf", "sr2", "cr2", "cr3", "crw", "raf",
+                 "orf", "rw2", "pef", "srw", "x3f", "3fr", "iiq", "erf", "mef", "mos", "kdc", "rwl"}
+
+
+def natuerlich(name):
+    """Sortierung wie Dolphin: Groß/klein egal, Zahlen numerisch (Bild2 < Bild10)."""
+    return [int(t) if t.isdigit() else t.casefold() for t in re.split(r"(\d+)", name)]
+
+
+def ordner_bilder(datei):
+    ordner = os.path.dirname(datei)
+    try:
+        namen = [n for n in os.listdir(ordner)
+                 if not n.startswith(".") and n.rsplit(".", 1)[-1].lower() in BILD_ENDUNGEN
+                 and os.path.isfile(os.path.join(ordner, n))]
+    except OSError:
+        return [datei]
+    liste = [os.path.join(ordner, n) for n in sorted(namen, key=natuerlich)]
+    return liste if datei in liste else [datei] + liste
+
+
+class ExifTool:
+    """Ein dauerhaft laufendes exiftool (-stay_open) – spart pro Bild den Perl-Start."""
+
+    def __init__(self):
+        self.p = subprocess.Popen(["exiftool", "-stay_open", "True", "-@", "-"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL)
+
+    def ausfuehren(self, args):
+        self.p.stdin.write(("\n".join(args) + "\n-execute\n").encode())
+        self.p.stdin.flush()
+        out = b""
+        while not out.endswith(b"{ready}\n"):
+            stueck = self.p.stdout.read1(65536)
+            if not stueck:
+                break
+            out += stueck
+        return out[:-len(b"{ready}\n")].decode("utf-8", "replace")
+
+    def json(self, args, datei):
+        try:
+            d = json.loads(self.ausfuehren(["-j", *args, datei]) or "[]")
+            return d[0] if d else {}
+        except Exception:
+            return {}
+
+    def beenden(self):
+        try:
+            self.p.stdin.write(b"-stay_open\nFalse\n")
+            self.p.stdin.flush()
+            self.p.wait(timeout=5)
+        except Exception:
+            self.p.kill()
+
+
+def exiftool_json(args, dateien):
+    try:
+        out = subprocess.run(["exiftool", "-j", "-q", "-q", *args, *dateien],
+                             capture_output=True, text=True, timeout=120).stdout
+        daten = json.loads(out) if out.strip() else []
+    except Exception:
+        daten = []
+    return {d.get("SourceFile"): d for d in daten}
+
+
+def wert(d, *keys):
+    for k in keys:
+        v = d.get(k)
+        if v not in (None, "", "-", "n/a", "Unknown", "Unbekannt"):
+            return v
+    return None
+
+
+def zahl(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def kurz_zahl(x, stellen=1):
+    """1.0 → '1', 5.6 → '5,6' (deutsches Komma) bzw. '5.6'."""
+    s = f"{x:.{stellen}f}".rstrip("0").rstrip(".")
+    return s.replace(".", ",") if DE else s
+
+
+def belichtung_text(t):
+    if t is None:
+        return None
+    if t >= 0.3:
+        return kurz_zahl(t, 1) + " s"
+    return f"1/{round(1 / t)} s"
+
+
+def datum_parsen(s):
+    if not s:
+        return None
+    s = str(s)
+    for fmt in ("%Y:%m:%d %H:%M:%S", "%Y:%m:%d %H:%M"):
+        try:
+            return datetime.strptime(s[:19] if fmt.endswith("%S") else s[:16], fmt)
+        except ValueError:
+            pass
+    return None
+
+
+def kamera_name(make, model):
+    make = (make or "").strip()
+    model = (model or "").strip()
+    marke = MARKEN.get(make, make.title() if make.isupper() else make)
+    if model.upper().startswith(make.split(" ")[0].upper()) and make:
+        model = model[len(make.split(" ")[0]):].strip()
+    # Sony-Codes lesbar machen: ILCE-7M2 → α7 II, ILCE-6400 → α6400
+    m = re.fullmatch(r"ILCE-(\d+)([A-Z]*?)(?:M(\d))?", model)
+    if marke == "Sony" and m:
+        roem = {"2": " II", "3": " III", "4": " IV", "5": " V"}.get(m.group(3) or "", "")
+        return marke, "α" + m.group(1) + m.group(2) + roem, model
+    return marke, model, ""
+
+
+def lies_ppm(pfad):
+    with open(pfad, "rb") as f:
+        roh = f.read()
+    # Kopf: P6\n<w> <h>\n<max>\n
+    teile, pos = [], 0
+    while len(teile) < 4:
+        while roh[pos:pos + 1].isspace():
+            pos += 1
+        if roh[pos:pos + 1] == b"#":
+            pos = roh.index(b"\n", pos) + 1
+            continue
+        start = pos
+        while not roh[pos:pos + 1].isspace():
+            pos += 1
+        teile.append(roh[start:pos])
+    pos += 1
+    w, h = int(teile[1]), int(teile[2])
+    return w, h, roh[pos:pos + w * h * 3]
+
+
+def histogramm(ppm_pfad):
+    w, h, px = lies_ppm(ppm_pfad)
+    n = w * h
+    faktor = 256 // HISTO_BINS
+    r = [0] * HISTO_BINS
+    g = [0] * HISTO_BINS
+    b = [0] * HISTO_BINS
+    l = [0] * HISTO_BINS
+    hell = dunkel = 0
+    for i in range(0, n * 3, 3):
+        rr, gg, bb = px[i], px[i + 1], px[i + 2]
+        r[rr // faktor] += 1
+        g[gg // faktor] += 1
+        b[bb // faktor] += 1
+        lum = (54 * rr + 183 * gg + 19 * bb) >> 8
+        l[lum // faktor] += 1
+        if rr >= 252 or gg >= 252 or bb >= 252:
+            hell += 1
+        if lum <= 3:
+            dunkel += 1
+    # Wurzel-Skalierung, damit Spitzen den Rest nicht plattdrücken
+    spitze = max(max(r), max(g), max(b), max(l), 1)
+    norm = lambda a: [round(math.sqrt(v / spitze), 4) for v in a]
+    return {"r": norm(r), "g": norm(g), "b": norm(b), "l": norm(l),
+            "lichter": round(100 * hell / n, 2), "tiefen": round(100 * dunkel / n, 2)}
+
+
+def vorschau_erzeugen(datei, ziel_jpg, ziel_ppm, orientierung, arbeitsordner, et=None):
+    """Größtes eingebettetes Vorschaubild (RAW) bzw. das Bild selbst verkleinern."""
+    quelle = datei
+    praefix = os.path.join(arbeitsordner, f"roh_{abs(hash(datei))}_")
+    if et:
+        et.ausfuehren(["-b", "-JpgFromRaw", "-PreviewImage", "-OtherImage",
+                       "-W!", praefix + "%t.jpg", datei])
+    else:
+        for tag in ("JpgFromRaw", "PreviewImage", "OtherImage"):
+            with open(praefix + tag + ".jpg", "wb") as f:
+                subprocess.run(["exiftool", "-b", f"-{tag}", datei], stdout=f,
+                               stderr=subprocess.DEVNULL, timeout=60)
+    roh = [praefix + t + ".jpg" for t in ("JpgFromRaw", "PreviewImage", "OtherImage")]
+    for tmp in roh:
+        if os.path.exists(tmp) and os.path.getsize(tmp) > 20000:
+            quelle = tmp
+            break
+    for tmp in roh:
+        if tmp != quelle and os.path.exists(tmp):
+            os.remove(tmp)
+    drehung = {3: ["-rotate", "180"], 6: ["-rotate", "90"], 8: ["-rotate", "270"]}
+    if quelle == datei:
+        dreh = ["-auto-orient"]
+    else:
+        dreh = drehung.get(int(orientierung or 1), [])
+    try:
+        subprocess.run(["magick", quelle + "[0]", *dreh, "-resize", f"{VORSCHAU_MAX}x{VORSCHAU_MAX}>",
+                        "-quality", "90", "-write", ziel_jpg,
+                        "-resize", "220x220>", "-depth", "8", "ppm:" + ziel_ppm],
+                       stderr=subprocess.DEVNULL, timeout=120, check=True)
+    except Exception:
+        return None
+    finally:
+        if quelle != datei and os.path.exists(quelle):
+            os.remove(quelle)
+    return ziel_jpg if os.path.exists(ziel_jpg) else None
+
+
+def bild_masse(jpg):
+    try:
+        out = subprocess.run(["magick", "identify", "-format", "%w %h", jpg],
+                             capture_output=True, text=True, timeout=30).stdout.split()
+        return int(out[0]), int(out[1])
+    except Exception:
+        return 3, 2
+
+
+def aufbereiten(datei, z, t, alle, arbeitsordner, idx, et=None):
+    marke, modell, modellcode = kamera_name(wert(t, "Make"), wert(t, "Model"))
+    iso = zahl(wert(z, "ISO"))
+    blende = zahl(wert(z, "FNumber"))
+    zeit = zahl(wert(z, "ExposureTime"))
+    bw = zahl(wert(z, "FocalLength"))
+    bw_kb = zahl(wert(z, "FocalLengthIn35mmFormat"))
+    korr = zahl(wert(z, "ExposureCompensation"))
+    breite = zahl(wert(z, "ImageWidth"))
+    hoehe = zahl(wert(z, "ImageHeight"))
+    groesse = zahl(wert(z, "FileSize"))
+    dt = datum_parsen(wert(z, "DateTimeOriginal", "CreateDate"))
+    dt_ist_aufnahme = True
+    if dt is None:
+        dt = datum_parsen(wert(z, "FileModifyDate"))
+        dt_ist_aufnahme = False
+
+    lw = None
+    if blende and zeit and iso:
+        lw = math.log2(blende * blende / zeit) - math.log2(iso / 100)
+
+    kacheln = [
+        {"titel": "ISO", "wert": f"{iso:.0f}" if iso else "–",
+         "sub": (tr("Lichtwert ", "EV ") + kurz_zahl(lw, 1)) if lw is not None else "", "icon": "brightness-high"},
+        {"titel": tr("Blende", "Aperture"), "wert": ("ƒ/" + kurz_zahl(blende, 1)) if blende else "–",
+         "sub": "", "icon": "camera-photo-symbolic"},
+        {"titel": tr("Verschluss", "Shutter"), "wert": belichtung_text(zeit) or "–",
+         "sub": (kurz_zahl(zeit, 4) + " s") if zeit and zeit < 0.3 else "", "icon": "chronometer"},
+        {"titel": tr("Brennweite", "Focal length"), "wert": (kurz_zahl(bw, 1) + " mm") if bw else "–",
+         "sub": (tr("Kleinbild", "35 mm equiv.") + f" {bw_kb:.0f} mm") if bw_kb and bw and abs(bw_kb - bw) > 0.6 else
+                (tr("Vollformat", "Full frame") if bw_kb else ""), "icon": "zoom-in"},
+    ]
+
+    objektiv = wert(t, "LensID", "LensModel", "Lens")
+    if objektiv and " or " in str(objektiv):
+        # exiftool rät bei manchen Kameras mehrere Objektive („A or B or C“) → eindeutigeres Feld
+        # nehmen, sonst nur den ersten Kandidaten mit Hinweis
+        eindeutig = next((v for v in (wert(t, "LensModel"), wert(t, "Lens")) if v and " or " not in str(v)), None)
+        objektiv = eindeutig or str(objektiv).split(" or ")[0] + tr(" (vermutlich)", " (probably)")
+    stabi = wert(t, "ImageStabilization", "VibrationReduction")
+    stil = wert(t, "PictureControlName", "CreativeStyle", "FilmMode", "PictureStyle")
+
+    def zeile(k, v):
+        return {"k": k, "v": str(v)} if v not in (None, "") else None
+
+    aufnahme = [zeile(tr("Programm", "Program"), wert(t, "ExposureProgram")),
+                zeile(tr("Messung", "Metering"), wert(t, "MeteringMode")),
+                zeile(tr("Fokus", "Focus"), wert(t, "FocusMode")),
+                zeile(tr("Weißabgleich", "White balance"), wert(t, "WhiteBalance")),
+                zeile(tr("Blitz", "Flash"), wert(t, "Flash")),
+                zeile(tr("Stabilisator", "Stabilisation"), stabi),
+                zeile(tr("Bildstil", "Picture style"), stil)]
+    mp = (breite * hoehe / 1e6) if breite and hoehe else None
+    aufl = None
+    if breite and hoehe:
+        aufl = f"{breite:.0f} × {hoehe:.0f}" + (f"  ·  {kurz_zahl(mp, 1)} MP" if mp else "")
+    gr_text = None
+    if groesse:
+        gr_text = kurz_zahl(groesse / 1048576, 1) + " MiB" if groesse >= 1048576 else \
+            kurz_zahl(groesse / 1024, 0) + " KiB"
+    ausloesungen = zahl(wert(z, "ShutterCount"))
+    datei_zeilen = [zeile("Format", wert(t, "FileType")),
+                    zeile(tr("Auflösung", "Resolution"), aufl),
+                    zeile(tr("Größe", "Size"), gr_text),
+                    zeile(tr("Farbraum", "Colour space"), wert(t, "ColorSpace")),
+                    zeile("Firmware", wert(t, "Software")),
+                    zeile(tr("Auslösungen", "Shutter count"),
+                          (f"{ausloesungen:,.0f}".replace(",", ".") if DE else f"{ausloesungen:,.0f}") if ausloesungen else None),
+                    zeile(tr("Seriennummer", "Serial number"), wert(t, "SerialNumber")),
+                    zeile(tr("Fotograf", "Artist"), wert(t, "Artist")),
+                    zeile("Copyright", wert(t, "Copyright"))]
+
+    gps = None
+    lat, lon = zahl(wert(z, "GPSLatitude")), zahl(wert(z, "GPSLongitude"))
+    if lat is not None and lon is not None and not (lat == 0 and lon == 0):
+        hoehe_m = zahl(wert(z, "GPSAltitude"))
+        gps = {"lat": lat, "lon": lon,
+               "text": f"{abs(lat):.5f}° {'N' if lat >= 0 else 'S'},  {abs(lon):.5f}° {tr('O', 'E') if lon >= 0 else 'W'}"
+                       .replace(".", "," if DE else "."),
+               "hoehe": (f"{hoehe_m:.0f} " + tr("m ü. M.", "m a.s.l.")) if hoehe_m is not None else ""}
+
+    # Alle Metadaten (gruppiert, ohne Binärblöcke)
+    liste = []
+    for key, eintrag in alle.items():
+        if key == "SourceFile" or not isinstance(eintrag, dict):
+            continue
+        v = eintrag.get("val")
+        if isinstance(v, (list, dict)):
+            v = ", ".join(map(str, v)) if isinstance(v, list) else json.dumps(v, ensure_ascii=False)
+        v = str(v)
+        if v.startswith("(Binary data") or v.startswith("base64:"):
+            continue
+        if len(v) > 300:
+            v = v[:300] + " …"
+        gruppe = key.split(":")[0]
+        gruppe = GRUPPEN.get(gruppe, gruppe if not gruppe.startswith("XMP-") else "XMP · " + gruppe[4:])
+        liste.append({"g": gruppe, "k": eintrag.get("desc") or key.split(":")[-1], "v": v})
+
+    jpg = os.path.join(arbeitsordner, f"{idx}.jpg")
+    ppm = os.path.join(arbeitsordner, f"{idx}.ppm")
+    vorschau = vorschau_erzeugen(datei, jpg, ppm, zahl(wert(z, "Orientation")), arbeitsordner, et)
+    histo = None
+    pw, ph = 3, 2
+    if vorschau:
+        pw, ph = bild_masse(vorschau)
+        try:
+            histo = histogramm(ppm)
+        except Exception:
+            histo = None
+        if os.path.exists(ppm):
+            os.remove(ppm)
+
+    datum_text = zeit_text = ""
+    if dt:
+        if DE:
+            datum_text = f"{WOCHENTAGE[dt.weekday()]}, {dt.day}. {MONATE[dt.month - 1]} {dt.year}"
+            zeit_text = dt.strftime("%H:%M") + " Uhr"
+        else:
+            datum_text = f"{WOCHENTAGE[dt.weekday()]}, {dt.day} {MONATE[dt.month - 1]} {dt.year}"
+            zeit_text = dt.strftime("%H:%M")
+
+    rating = zahl(wert(z, "Rating")) or 0
+
+    kopiertext = "\n".join(filter(None, [
+        os.path.basename(datei),
+        f"{marke} {modell}".strip(),
+        objektiv,
+        f"{datum_text}, {zeit_text}" if datum_text else None,
+        "  ·  ".join(k["wert"] for k in kacheln if k["wert"] != "–"),
+        ((tr("Belichtungskorrektur", "Exposure compensation") + f" {korr:+.1f} EV").replace(".", "," if DE else ".") if korr is not None else None),
+    ]))
+
+    return {
+        "name": os.path.basename(datei),
+        "ordner": os.path.dirname(datei),
+        "pfad": datei,
+        "marke": marke, "modell": modell, "modellcode": modellcode,
+        "objektiv": objektiv or "",
+        "datum": datum_text, "uhrzeit": zeit_text, "datumIstAufnahme": dt_ist_aufnahme,
+        "kacheln": kacheln,
+        "hatExif": any(k["wert"] != "–" for k in kacheln),
+        "korrektur": korr,
+        "aufnahme": [x for x in aufnahme if x],
+        "datei": [x for x in datei_zeilen if x],
+        "gps": gps,
+        "bewertung": int(rating) if rating > 0 else 0,
+        "vorschau": vorschau or "",
+        "vw": pw, "vh": ph,
+        "histo": histo,
+        "alle": liste,
+        "kopiertext": kopiertext,
+    }
+
+
+def schreibe_json(pfad, daten):
+    tmp = pfad + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(daten, f, ensure_ascii=False)
+    os.replace(tmp, pfad)
+
+
+def lies_wunsch(pfad, standard):
+    try:
+        with open(pfad) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return standard
+
+
+def main():
+    if "--version" in sys.argv[1:]:
+        print(f"{NAME} {VERSION}")
+        return 0
+    if "--help" in sys.argv[1:] or "-h" in sys.argv[1:] or len(sys.argv) < 2:
+        print(tr(f"Aufruf: {NAME} [--alle] BILD [BILD …]\n"
+                 "  Ein Bild: ganzer Ordner mit ←/→ blätterbar.  --alle: gleich „Alle Metadaten“ zeigen.",
+                 f"Usage: {NAME} [--all] IMAGE [IMAGE …]\n"
+                 "  One image: browse its whole folder with ←/→.  --all: open “All metadata” directly."))
+        return 0
+    alle_zeigen = bool({"--alle", "--all"} & set(sys.argv[1:]))   # direkt mit „Alle Metadaten“ öffnen
+    gewaehlt = [os.path.abspath(a) for a in sys.argv[1:] if os.path.isfile(a)]
+    if not gewaehlt:
+        subprocess.run(["kdialog", "--title", "Photo Peek", "--sorry", tr("Keine Bilddatei übergeben.", "No image file given.")])
+        return 1
+    if len(gewaehlt) == 1:
+        dateien = ordner_bilder(gewaehlt[0])     # ganzer Ordner, Start beim angeklickten
+        start = dateien.index(gewaehlt[0])
+    else:
+        dateien, start = gewaehlt, 0
+
+    arbeitsordner = tempfile.mkdtemp(prefix="photo-peek-")
+    wunsch_datei = os.path.join(arbeitsordner, "wunsch")
+    et = ExifTool()
+    try:
+        schreibe_json(os.path.join(arbeitsordner, "index.json"),
+                      {"anzahl": len(dateien), "start": start, "sprache": SPRACHE,
+                       "namen": [os.path.basename(d) for d in dateien]})
+
+        umgebung = dict(os.environ, QML_XHR_ALLOW_FILE_READ="1", QML_XHR_ALLOW_FILE_WRITE="1")
+        fenster = subprocess.Popen([qml_laufzeit(), "-a", "gui", QML_DATEI, "--", *(["--alle"] if alle_zeigen else []), arbeitsordner],
+                                   env=umgebung, stderr=None if os.environ.get("PHOTO_PEEK_DEBUG") else subprocess.DEVNULL)
+
+        def arbeit(i):
+            d = dateien[i]
+            try:
+                z = et.json(["-n", *[f"-{t}" for t in TAGS_ZAHL]], d)
+                t = et.json(["-lang", SPRACHE, *[f"-{t}" for t in TAGS_TEXT]], d)
+                a = et.json(["-G1", "-l", "-lang", SPRACHE, "-x", "System:all", "-x", "ExifTool:all"], d)
+                info = aufbereiten(d, z, t, a, arbeitsordner, i, et)
+            except Exception as e:  # nie das Fenster hängen lassen
+                info = {"name": os.path.basename(d), "fehler": str(e), "kacheln": [], "aufnahme": [],
+                        "datei": [], "alle": [], "vorschau": "", "vw": 3, "vh": 2}
+            schreibe_json(os.path.join(arbeitsordner, f"{i}.json"), info)
+
+        def voll_entwickeln(i):
+            """Volle Auflösung fürs Zoomen: RAW über libraw (ImageMagick), sonst das Original."""
+            d = dateien[i]
+            ziel = os.path.join(arbeitsordner, f"{i}_voll.jpg")
+            if d.rsplit(".", 1)[-1].lower() in RAW_ENDUNGEN:
+                try:
+                    subprocess.run(["magick", d, "-auto-orient", "-quality", "92", ziel],
+                                   stderr=subprocess.DEVNULL, timeout=120, check=True)
+                except Exception:
+                    ziel = ""
+            else:
+                ziel = d
+            schreibe_json(os.path.join(arbeitsordner, f"{i}_voll.json"), {"pfad": ziel})
+
+        # Bei Bedarf aufbereiten: zuerst das gezeigte Bild, dann die Nachbarn
+        n = len(dateien)
+        erledigt = set()
+        voll_erledigt = set()
+        voll_datei = os.path.join(arbeitsordner, "voll")
+        while fenster.poll() is None:
+            v = lies_wunsch(voll_datei, -1)       # QML: „dieses Bild wird gezoomt“
+            if v >= 0 and v not in voll_erledigt:
+                voll_erledigt.add(v)
+                voll_entwickeln(v)
+                continue
+            w = lies_wunsch(wunsch_datei, start) % n
+            reihe = [w, w + 1, w - 1, w + 2, w + 3, w - 2]
+            ziel = next((k % n for k in reihe if k % n not in erledigt), None)
+            if ziel is None:
+                time.sleep(0.05)
+                continue
+            arbeit(ziel)
+            erledigt.add(ziel)
+    finally:
+        et.beenden()
+        shutil.rmtree(arbeitsordner, ignore_errors=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

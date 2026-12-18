@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Per-user setup for Photo Peek in KDE Plasma (run once per user, then restart Dolphin).
+
+  dolphin-photo-peek-setup                 Space opens Photo Peek in Dolphin (like Quick Look)
+                                           + KWin rule so the window shows a camera icon
+  dolphin-photo-peek-setup --enter-rename  additionally: Enter renames (F2 keeps working);
+                                           files/folders then open by double-click only
+  dolphin-photo-peek-setup --remove        undo everything
+
+Dolphin's selection mode also uses Space by default, so its shortcut is cleared
+(the mode stays available in the Edit menu). Works with Dolphin builds that support
+shortcuts for context-menu actions (KIO ≥ 6.24). Restart Dolphin afterwards.
+"""
+import os
+import shutil
+import sys
+import subprocess
+import xml.etree.ElementTree as ET
+
+RC = os.path.expanduser("~/.local/share/kxmlgui5/dolphin/dolphinui.rc")
+PEEK = "servicemenu_dolphin-photo-peek.desktop::peek"
+MINIMAL = """<!DOCTYPE gui SYSTEM "kpartgui.dtd">
+<gui name="dolphin" version="1">
+ <ActionProperties scheme="Default"/>
+</gui>
+"""
+
+
+def load():
+    if not os.path.exists(RC):
+        os.makedirs(os.path.dirname(RC), exist_ok=True)
+        # low version on purpose: KXMLGUI keeps Dolphin's own UI and only merges our ActionProperties
+        with open(RC, "w") as f:
+            f.write(MINIMAL)
+    else:
+        shutil.copy2(RC, RC + ".photo-peek-backup")
+    text = open(RC, encoding="utf-8").read()
+    doctype = text[:text.index("<gui")] if "<gui" in text else ""
+    return ET.ElementTree(ET.fromstring(text[len(doctype):])), doctype
+
+
+def props(root):
+    p = root.find("ActionProperties")
+    if p is None:
+        p = ET.SubElement(root, "ActionProperties", {"scheme": "Default"})
+    return p
+
+
+def set_shortcut(p, name, shortcut):
+    for a in p.findall("Action"):
+        if a.get("name") == name:
+            if shortcut is None:
+                a.attrib.pop("shortcut", None)
+                if len(a.attrib) == 1:
+                    p.remove(a)
+            else:
+                a.set("shortcut", shortcut)
+            return
+    if shortcut is not None:
+        ET.SubElement(p, "Action", {"name": name, "shortcut": shortcut})
+
+
+KWIN_RULE = "dolphin-photo-peek"
+KWIN_KEYS = {
+    "Description": "Photo Peek: camera icon",
+    "desktopfile": "dolphin-photo-peek-viewer", "desktopfilerule": "2",
+    "title": "^Photo Peek( — .*)?$", "titlematch": "3",
+    "types": "1", "wmclassmatch": "0",
+}
+
+
+def kconfig(*args):
+    try:
+        return subprocess.run(list(args), capture_output=True, text=True).stdout.strip()
+    except FileNotFoundError:
+        return None
+
+
+def kwin_rule(add):
+    """KWin cannot know the icon of a qml-runtime window; this rule maps it to our .desktop file."""
+    if kconfig("kreadconfig6", "--help") is None:
+        return "(kwriteconfig6 not found – skipped window icon rule)"
+    rules = [r for r in (kconfig("kreadconfig6", "--file", "kwinrulesrc", "--group", "General", "--key", "rules") or "").split(",") if r]
+    if add:
+        for k, v in KWIN_KEYS.items():
+            kconfig("kwriteconfig6", "--file", "kwinrulesrc", "--group", KWIN_RULE, "--key", k, v)
+        if KWIN_RULE not in rules:
+            rules.append(KWIN_RULE)
+    else:
+        kconfig("kwriteconfig6", "--file", "kwinrulesrc", "--group", KWIN_RULE, "--key", "Description", "--delete")
+        for k in KWIN_KEYS:
+            kconfig("kwriteconfig6", "--file", "kwinrulesrc", "--group", KWIN_RULE, "--key", k, "--delete")
+        rules = [r for r in rules if r != KWIN_RULE]
+    kconfig("kwriteconfig6", "--file", "kwinrulesrc", "--group", "General", "--key", "rules", ",".join(rules))
+    kconfig("kwriteconfig6", "--file", "kwinrulesrc", "--group", "General", "--key", "count", str(len(rules)))
+    for cmd in (["qdbus6", "org.kde.KWin", "/KWin", "reconfigure"],
+                ["busctl", "--user", "call", "org.kde.KWin", "/KWin", "org.kde.KWin", "reconfigure"]):
+        if kconfig(*cmd) is not None:
+            break
+    return "window icon rule " + ("added" if add else "removed")
+
+
+def main():
+    args = set(sys.argv[1:])
+    if args & {"-h", "--help"}:
+        print(__doc__)
+        return
+    tree, doctype = load()
+    p = props(tree.getroot())
+    if "--remove" in args:
+        set_shortcut(p, PEEK, None)
+        set_shortcut(p, "toggle_selection_mode", None)
+        set_shortcut(p, "renamefile", None)
+        msg = "Photo Peek shortcuts removed, " + kwin_rule(False) + "."
+    else:
+        set_shortcut(p, PEEK, "Space")
+        set_shortcut(p, "toggle_selection_mode", "")
+        if "--enter-rename" in args:
+            set_shortcut(p, "renamefile", "Return; F2")
+        msg = ("Space → Photo Peek" + (", Enter → rename" if "--enter-rename" in args else "")
+               + ", " + kwin_rule(True) + ".")
+    ET.indent(tree, " ")
+    with open(RC, "w", encoding="utf-8") as f:
+        f.write(doctype + ET.tostring(tree.getroot(), encoding="unicode") + "\n")
+    print(msg, "Restart Dolphin to apply.")
+
+
+if __name__ == "__main__":
+    main()

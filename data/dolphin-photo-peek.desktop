@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Service
+MimeType=image/*;
+Actions=peek;
+X-KDE-Priority=TopLevel
+
+[Desktop Action peek]
+Name=Peek (photo info)
+Name[de]=Foto-Infos anzeigen
+Icon=camera-photo
+Exec=@BINDIR@/dolphin-photo-peek %F

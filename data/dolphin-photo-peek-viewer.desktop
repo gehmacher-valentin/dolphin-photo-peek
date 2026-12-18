@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Photo Peek
+Comment=Quick look with EXIF data for photos
+Comment[de]=Schnellvorschau mit Aufnahmedaten für Fotos
+Icon=camera-photo
+Exec=@BINDIR@/dolphin-photo-peek %F
+MimeType=image/jpeg;image/png;image/tiff;image/webp;image/heif;image/avif;image/x-adobe-dng;image/x-dcraw;
+NoDisplay=true
+Terminal=false

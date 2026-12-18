@@ -1,0 +1,13 @@
+post_install() {
+    echo ">> Photo Peek: right-click a photo in Dolphin → “Peek (photo info)”."
+    echo ">> For the Space shortcut (like Quick Look) run once as your user:  dolphin-photo-peek-setup"
+    echo ">> Then restart Dolphin."
+}
+
+post_upgrade() {
+    post_install
+}
+
+pre_remove() {
+    echo ">> To remove your personal shortcuts run:  dolphin-photo-peek-setup --remove"
+}

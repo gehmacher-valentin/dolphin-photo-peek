@@ -1,0 +1,11 @@
+thumbnailer/dngpreview.so
+thumbnailer/dngpreview.moc
+src/qml/_shot.qml
+__pycache__/
+*.pyc
+/pkg/
+/src/*.tar.*
+packaging/arch/*.tar.*
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/dolphin-photo-peek/

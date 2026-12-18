@@ -1,0 +1,14 @@
+{
+    "CacheThumbnail": true,
+    "KPlugin": {
+        "Description": "Fast DNG thumbnails from the embedded preview",
+        "Description[de]": "Schnelle DNG-Vorschaubilder aus der eingebetteten Vorschau",
+        "EnabledByDefault": true,
+        "MimeTypes": [
+            "image/x-adobe-dng"
+        ],
+        "Name": "DNG (embedded preview)",
+        "Name[de]": "DNG (eingebettete Vorschau)"
+    },
+    "ThumbnailerVersion": "1"
+}
