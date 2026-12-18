@@ -14,7 +14,7 @@ optdepends=('dolphin: context menu and Space shortcut'
             'maplibre-native-qt: map for photos with GPS data')
 install=dolphin-photo-peek.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('e73c22964872801753c188dbf4247af5940307741922ab3811f4b800298f6011')
 
 build() {
     cd "$pkgname-$pkgver"
