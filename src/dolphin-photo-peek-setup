@@ -81,7 +81,10 @@ def kwin_rule(add):
     """KWin cannot know the icon of a qml-runtime window; this rule maps it to our .desktop file."""
     if kconfig("kreadconfig6", "--help") is None:
         return "(kwriteconfig6 not found – skipped window icon rule)"
-    rules = [r for r in (kconfig("kreadconfig6", "--file", "kwinrulesrc", "--group", "General", "--key", "rules") or "").split(",") if r]
+    # Plasma 6 keeps the rule list in General/Order, older versions in General/rules + count
+    order = kconfig("kreadconfig6", "--file", "kwinrulesrc", "--group", "General", "--key", "Order") or ""
+    key = "Order" if order else "rules"
+    rules = [r for r in (order or kconfig("kreadconfig6", "--file", "kwinrulesrc", "--group", "General", "--key", "rules") or "").split(",") if r]
     if add:
         for k, v in KWIN_KEYS.items():
             kconfig("kwriteconfig6", "--file", "kwinrulesrc", "--group", KWIN_RULE, "--key", k, v)
@@ -92,8 +95,9 @@ def kwin_rule(add):
         for k in KWIN_KEYS:
             kconfig("kwriteconfig6", "--file", "kwinrulesrc", "--group", KWIN_RULE, "--key", k, "--delete")
         rules = [r for r in rules if r != KWIN_RULE]
-    kconfig("kwriteconfig6", "--file", "kwinrulesrc", "--group", "General", "--key", "rules", ",".join(rules))
-    kconfig("kwriteconfig6", "--file", "kwinrulesrc", "--group", "General", "--key", "count", str(len(rules)))
+    kconfig("kwriteconfig6", "--file", "kwinrulesrc", "--group", "General", "--key", key, ",".join(rules))
+    if key == "rules":
+        kconfig("kwriteconfig6", "--file", "kwinrulesrc", "--group", "General", "--key", "count", str(len(rules)))
     for cmd in (["qdbus6", "org.kde.KWin", "/KWin", "reconfigure"],
                 ["busctl", "--user", "call", "org.kde.KWin", "/KWin", "org.kde.KWin", "reconfigure"]):
         if kconfig(*cmd) is not None:
